@@ -1,0 +1,7 @@
+# Profile 平面挂一行即可：这个插件不区分 preset，所有 agent 都继承它注入的段落。
+#
+# 段落的内容按各自会话的工作目录解析，所以一个实例能服务所有工作区。
+#
+- insert:
+    - id: memory-prompt
+      name: dsh-memory-prompt

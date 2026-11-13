@@ -1,0 +1,22 @@
+{
+  "name": "dsh-memory-prompt",
+  "version": "0.1.0",
+  "description": "按工作区注入两层记忆：常驻事实与按需经验库",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "content",
+    "cordis.patch.yml",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
