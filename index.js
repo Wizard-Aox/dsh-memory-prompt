@@ -24,11 +24,42 @@
  */
 import { existsSync, mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 /** 随包发布的 Markdown 文案目录。改文案改这里，不用碰代码。 */
 const CONTENT_DIR = join(dirname(fileURLToPath(import.meta.url)), 'content')
+
+/**
+ * 消息的生产者身份。
+ *
+ * DSH 会话格式 v4 要求每条消息的 source「自报家门」：退役的通用 kind `plugin`
+ * 在写入与读取两侧都会被拒（`format v4 message requires a producer-owned
+ * source kind`），第三方插件的规范形态是 `plugin:<包名>`。
+ *
+ * 用自定义 kind（比如 `memory-facts`）的后果很隐蔽：消息写入被拒 → 不持久化
+ * → 下一步找不到它 → 每步重复追加，把对话撑爆。
+ */
+const SOURCE_KIND = 'plugin:dsh-memory-prompt'
+
+/**
+ * 从 DSH 安装位置解析 `@deepseek-ai/dsh-llm`，取出 `createUserMessage`。
+ *
+ * 本插件装在 profile 的 node_modules 里，看不到 DSH 的嵌套依赖，所以要用 dsh
+ * 自己的入口文件作解析基准（`process.argv[1]` 就是它）。
+ * @returns {Promise<object | undefined>} 模块命名空间，不可用时为 undefined。
+ */
+async function loadLlm() {
+  try {
+    const anchor = typeof process.argv[1] === 'string' ? process.argv[1] : import.meta.url
+    const resolved = createRequire(anchor).resolve('@deepseek-ai/dsh-llm')
+    return await import(pathToFileURL(resolved).href)
+  } catch {
+    return undefined
+  }
+}
 
 /**
  * 读一段随包文案。
@@ -66,7 +97,7 @@ const inject = ['systemPrompt', 'workingDirectory']
 const DEFAULTS = {
   path: '.dsh/skills/memory/FACT.md',
   sectionName: 'memory:facts',
-  order: 650,
+  order: 999,
   heading: '# 本工作区的项目事实（.dsh/skills/memory/FACT.md）',
   guideName: 'memory:guide',
   guideOrder: 640,
@@ -311,7 +342,7 @@ function seedIfMissing(ctx, file, template) {
  * @param ctx - an agent scope context.
  * @param rawConfig - workspace-relative file location and section placement.
  */
-function apply(ctx, rawConfig) {
+async function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
 
   // One preset mounts ONCE per process and every session in that preset shares
@@ -379,16 +410,87 @@ function apply(ctx, rawConfig) {
     )
   }
 
-  ctx.effect(
-    () =>
-      ctx.systemPrompt.section({
-        name: config.sectionName,
-        order: config.order,
-        text: (assembly) => memoryFor(assembly?.agent)?.body(config.heading) ?? '',
-        interpolate: false,
-      }),
-    'memory-prompt.section()',
-  )
+  // FACT 作为 **snapshot 消息** 注入，而不是 system-prompt 的 section。
+  //
+  // 为什么不是 section：DeepSeek 的缓存从第一个差异处失效，而 section 排在
+  // tool declarations 之前——FACT 高频修改，会连累工具声明和整段对话历史。
+  // 消息排在工具与技能目录之后，改动只影响它自己。
+  //
+  // 为什么两条路之前都失败：
+  //   ① `context` 注册：那种带排在 section 之前，比 section 还靠前。
+  //   ② 自定义 source.kind 的消息：被会话格式 v4 拒写，不持久化 → 每步重复追加。
+  // 现在按 v4 契约走：`plugin:<包名>` + `form: 'snapshot'` + `sections`。
+  // snapshot 的语义正是"同一生产者的后一个快照取代前一个"。
+  const llm = await loadLlm()
+  const createUserMessage = llm?.createUserMessage
+
+  if (typeof createUserMessage !== 'function') {
+    ctx.logger.warn('memory-prompt: 解析不到 @deepseek-ai/dsh-llm，FACT 退回 section 注入（位置靠前）')
+    ctx.effect(
+      () =>
+        ctx.systemPrompt.section({
+          name: config.sectionName,
+          order: config.order,
+          text: (assembly) => memoryFor(assembly?.agent)?.body(config.heading) ?? '',
+          interpolate: false,
+        }),
+      'memory-prompt.section()',
+    )
+  } else {
+    /**
+     * 每个 agent 最后一次注入的摘要。
+     *
+     * 兜底用：万一消息因为别的原因没持久化，至少同一进程内不会重复追加同一份内容。
+     * @type {Map<object, string>}
+     */
+    const injectedDigest = new Map()
+
+    ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+
+      try {
+        const body = memoryFor(agent)?.body(config.heading) ?? ''
+        const messages = decision.messages ?? []
+        const isFacts = (message) => message?.source?.kind === SOURCE_KIND
+        const existing = messages.find(isFacts)
+
+        if (body.length === 0) {
+          injectedDigest.delete(agent)
+          return existing === undefined ? decision : { ...decision, messages: messages.filter((m) => !isFacts(m)) }
+        }
+
+        const digest = createHash('sha1').update(body).digest('hex')
+        const sameAsLive = injectedDigest.get(agent) === digest
+        // 已有同内容的消息，或本进程已经注入过同内容（但没被持久化）→ 不动
+        if (sameAsLive) return decision
+        if (existing !== undefined && existing.source?.sections?.[0]?.text === body) {
+          injectedDigest.set(agent, digest)
+          return decision
+        }
+
+        signal?.throwIfAborted?.()
+        const message = createUserMessage({
+          content: [{ type: 'text', text: body }],
+          source: {
+            kind: SOURCE_KIND,
+            form: 'snapshot',
+            sections: [{ name: config.sectionName, text: body }],
+          },
+        })
+        injectedDigest.set(agent, digest)
+        return { ...decision, messages: [...messages.filter((m) => !isFacts(m)), message] }
+      } catch (error) {
+        // fail-open：注入失败不该拖垮整个回合
+        ctx.logger.warn(`memory-prompt: FACT 注入失败，放行原始消息：${String(error?.message ?? error)}`)
+        return decision
+      }
+    })
+
+    ctx.on('agent/disposed', ({ agent }) => {
+      injectedDigest.delete(agent)
+    })
+  }
 
   ctx.effect(() => () => {
     for (const entry of perWorkspace.values()) entry.memory.dispose()
