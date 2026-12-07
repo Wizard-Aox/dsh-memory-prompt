@@ -4,6 +4,22 @@
   "description": "按工作区注入两层记忆：常驻事实与按需经验库",
   "type": "module",
   "license": "MIT",
+  "author": "Wizard_Aox",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wizard-Aox/dsh-memory-prompt.git"
+  },
+  "homepage": "https://github.com/Wizard-Aox/dsh-memory-prompt#readme",
+  "bugs": {
+    "url": "https://github.com/Wizard-Aox/dsh-memory-prompt/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "memory",
+    "prompt"
+  ],
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json"
@@ -12,6 +28,7 @@
     "index.js",
     "content",
     "cordis.patch.yml",
+    "README.md",
     "LICENSE"
   ],
   "dsh": {
